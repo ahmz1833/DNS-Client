@@ -1,0 +1,343 @@
+#!/bin/sh
+
+# Simple DNS Client for busybox/minimal environments
+# Focuses on what actually works with limited tools
+# Compatible with ash, dash, busybox shell
+
+# Parse command line arguments
+DOMAIN="$1"
+SERVER="${2:-1.1.1.1}"
+PROTOCOL="${3:-auto}"
+TYPE="${4:-A}"
+
+# Show usage if no domain provided
+if [ -z "$DOMAIN" ]; then
+    cat << 'EOF'
+Simple DNS Client - Minimal busybox-compatible DNS resolver
+
+Usage: dns-simple <domain> [server] [protocol] [type]
+
+Arguments:
+  domain      Domain name to resolve (required)
+  server      DNS server IP or name (default: 1.1.1.1)
+  protocol    Query method (default: auto)
+  type        Record type (default: A)
+
+Protocols:
+  auto        Try methods in order: nslookup, dig, wget, nc
+  nslookup    Use nslookup (most compatible)
+  dig         Use dig if available
+  wget        Use wget for DNS-over-HTTPS
+  nc          Use netcat for raw UDP queries
+
+Examples:
+  dns-simple google.com
+  dns-simple google.com 8.8.8.8
+  dns-simple google.com 1.1.1.1 nslookup
+  dns-simple google.com 8.8.8.8 wget
+  dns-simple example.com 9.9.9.9 auto AAAA
+
+Server shortcuts:
+  cloudflare, cf    -> 1.1.1.1
+  google, g8        -> 8.8.8.8
+  quad9, q9         -> 9.9.9.9
+
+EOF
+    exit 1
+fi
+
+# Resolve server shortcuts
+case "$SERVER" in
+    "cloudflare"|"cf") SERVER="1.1.1.1" ;;
+    "google"|"g8") SERVER="8.8.8.8" ;;
+    "quad9"|"q9") SERVER="9.9.9.9" ;;
+esac
+
+# Check if a command exists
+have_cmd() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+# Logging function
+log() {
+    if [ "${VERBOSE:-0}" = "1" ]; then
+        echo "[$(date '+%H:%M:%S')] $*" >&2
+    fi
+}
+
+# Error logging
+error() {
+    echo "ERROR: $*" >&2
+}
+
+# DNS query using nslookup (most compatible)
+query_nslookup() {
+    local domain="$1"
+    local server="$2"
+    local type="$3"
+    
+    log "Using nslookup: $domain ($type) via $server"
+    
+    if [ "$type" = "A" ]; then
+        # For A records, extract IP addresses
+        nslookup "$domain" "$server" 2>/dev/null | \
+        awk '/^Address: / && !/127\.0\.0\./ && !/::1/ { 
+            gsub(/.*: /, ""); 
+            if($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print $0 
+        }'
+    else
+        # For other record types, show basic info
+        nslookup -type="$type" "$domain" "$server" 2>/dev/null | \
+        grep -v "^Server:" | grep -v "^Address:" | grep -v "^$" | \
+        grep -v "Non-authoritative"
+    fi
+}
+
+# DNS query using dig (if available)
+query_dig() {
+    local domain="$1"
+    local server="$2"
+    local type="$3"
+    
+    log "Using dig: $domain ($type) via $server"
+    
+    dig @"$server" "$domain" "$type" +short 2>/dev/null
+}
+
+# DNS query using wget (DNS over HTTPS)
+query_wget() {
+    local domain="$1"
+    local server="$2"
+    local type="$3"
+    
+    log "Using wget (DoH): $domain ($type) via $server"
+    
+    # Map server to DoH endpoint
+    local doh_url
+    case "$server" in
+        "1.1.1.1"|"1.0.0.1")
+            doh_url="https://cloudflare-dns.com/dns-query"
+            ;;
+        "8.8.8.8"|"8.8.4.4")
+            doh_url="https://dns.google/dns-query"
+            ;;
+        "9.9.9.9"|"149.112.112.112")
+            doh_url="https://dns.quad9.net/dns-query"
+            ;;
+        *)
+            error "DoH not supported for server $server"
+            return 1
+            ;;
+    esac
+    
+    # Map record type to number
+    local type_num
+    case "$type" in
+        "A") type_num=1 ;;
+        "AAAA") type_num=28 ;;
+        "MX") type_num=15 ;;
+        "TXT") type_num=16 ;;
+        "NS") type_num=2 ;;
+        "CNAME") type_num=5 ;;
+        *) type_num=1 ;;
+    esac
+    
+    # Query using wget
+    wget -q -T 10 --header="Accept: application/dns-json" \
+         -O - "${doh_url}?name=${domain}&type=${type_num}" 2>/dev/null | \
+    sed 's/},{/}\n{/g' | grep '"data":' | \
+    sed 's/.*"data":"\([^"]*\)".*/\1/' | head -1
+}
+
+# DNS query using curl (DNS over HTTPS)
+query_curl() {
+    local domain="$1"
+    local server="$2"
+    local type="$3"
+    
+    log "Using curl (DoH): $domain ($type) via $server"
+    
+    # Map server to DoH endpoint
+    local doh_url
+    case "$server" in
+        "1.1.1.1"|"1.0.0.1")
+            doh_url="https://cloudflare-dns.com/dns-query"
+            ;;
+        "8.8.8.8"|"8.8.4.4")
+            doh_url="https://dns.google/dns-query"
+            ;;
+        "9.9.9.9"|"149.112.112.112")
+            doh_url="https://dns.quad9.net/dns-query"
+            ;;
+        *)
+            error "DoH not supported for server $server"
+            return 1
+            ;;
+    esac
+    
+    # Map record type to number
+    local type_num
+    case "$type" in
+        "A") type_num=1 ;;
+        "AAAA") type_num=28 ;;
+        "MX") type_num=15 ;;
+        "TXT") type_num=16 ;;
+        "NS") type_num=2 ;;
+        "CNAME") type_num=5 ;;
+        *) type_num=1 ;;
+    esac
+    
+    # Query using curl
+    curl -s -m 10 -H "Accept: application/dns-json" \
+         "${doh_url}?name=${domain}&type=${type_num}" 2>/dev/null | \
+    sed 's/},{/}\n{/g' | grep '"data":' | \
+    sed 's/.*"data":"\([^"]*\)".*/\1/' | head -1
+}
+
+# Simple UDP query using netcat (basic implementation)
+query_nc() {
+    local domain="$1"
+    local server="$2"
+    local type="$3"
+    
+    log "Using netcat (UDP): $domain ($type) via $server"
+    
+    # This is a very basic implementation
+    # Only works for simple A record queries
+    if [ "$type" != "A" ]; then
+        error "Netcat method only supports A records"
+        return 1
+    fi
+    
+    # Create a simple DNS query using printf
+    # This is highly simplified and may not work in all cases
+    printf '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' > /tmp/dns_query.$$
+    
+    # Add domain name (simplified)
+    echo "$domain" | awk -F. '{
+        for(i=1; i<=NF; i++) {
+            printf "%c%s", length($i), $i
+        }
+        printf "%c", 0
+    }' >> /tmp/dns_query.$$
+    
+    # Add query type (A record) and class (IN)
+    printf '\x00\x01\x00\x01' >> /tmp/dns_query.$$
+    
+    # Send query and try to parse response
+    if nc -u -w 5 "$server" 53 < /tmp/dns_query.$$ 2>/dev/null | \
+       od -t u1 | awk '
+       /4 [0-9]+ [0-9]+ [0-9]+ [0-9]+/ {
+           if(NF >= 6) printf "%d.%d.%d.%d\n", $3, $4, $5, $6
+       }' > /tmp/dns_result.$$; then
+        cat /tmp/dns_result.$$
+    fi
+    
+    # Clean up
+    rm -f /tmp/dns_query.$$ /tmp/dns_result.$$
+}
+
+# Main query function
+perform_query() {
+    local domain="$1"
+    local server="$2"
+    local protocol="$3"
+    local type="$4"
+    local result=""
+    
+    case "$protocol" in
+        "nslookup")
+            if have_cmd nslookup; then
+                result=$(query_nslookup "$domain" "$server" "$type")
+            else
+                error "nslookup not available"
+                return 1
+            fi
+            ;;
+        "dig")
+            if have_cmd dig; then
+                result=$(query_dig "$domain" "$server" "$type")
+            else
+                error "dig not available"
+                return 1
+            fi
+            ;;
+        "wget")
+            if have_cmd wget; then
+                result=$(query_wget "$domain" "$server" "$type")
+            else
+                error "wget not available"
+                return 1
+            fi
+            ;;
+        "curl")
+            if have_cmd curl; then
+                result=$(query_curl "$domain" "$server" "$type")
+            else
+                error "curl not available"
+                return 1
+            fi
+            ;;
+        "nc")
+            if have_cmd nc; then
+                result=$(query_nc "$domain" "$server" "$type")
+            else
+                error "netcat not available"
+                return 1
+            fi
+            ;;
+        "auto")
+            # Try methods in order of reliability
+            if have_cmd nslookup; then
+                log "Trying nslookup..."
+                result=$(query_nslookup "$domain" "$server" "$type")
+            elif have_cmd dig; then
+                log "Trying dig..."
+                result=$(query_dig "$domain" "$server" "$type")
+            elif have_cmd wget; then
+                log "Trying wget (DoH)..."
+                result=$(query_wget "$domain" "$server" "$type")
+            elif have_cmd curl; then
+                log "Trying curl (DoH)..."
+                result=$(query_curl "$domain" "$server" "$type")
+            elif have_cmd nc; then
+                log "Trying netcat..."
+                result=$(query_nc "$domain" "$server" "$type")
+            else
+                error "No suitable DNS query method available"
+                error "Need one of: nslookup, dig, wget, curl, or nc"
+                return 1
+            fi
+            ;;
+        *)
+            error "Unknown protocol: $protocol"
+            error "Use: auto, nslookup, dig, wget, curl, or nc"
+            return 1
+            ;;
+    esac
+    
+    # Output result
+    if [ -n "$result" ]; then
+        echo "$result"
+        return 0
+    else
+        error "No results returned for $domain"
+        return 1
+    fi
+}
+
+# Show what tools are available (if verbose)
+if [ "${VERBOSE:-0}" = "1" ]; then
+    echo "Available tools:" >&2
+    for tool in nslookup dig wget curl nc; do
+        if have_cmd "$tool"; then
+            echo "  ✓ $tool" >&2
+        else
+            echo "  ✗ $tool" >&2
+        fi
+    done
+    echo >&2
+fi
+
+# Perform the DNS query
+perform_query "$DOMAIN" "$SERVER" "$PROTOCOL" "$TYPE"

@@ -6,7 +6,7 @@ SYSCONFDIR = /etc
 SYSTEMDDIR = /etc/systemd/system
 
 # Scripts
-SCRIPTS = dns-proxy dns-query dns-config
+SCRIPTS = dns-proxy dns-query dns-config dns-simple
 
 .PHONY: help install uninstall test status clean
 

@@ -2,6 +2,9 @@
 
 # Minimal DNS Client for busybox/limited environments
 # Uses only POSIX shell and basic utilities
+# Compatible with ash, dash, and other minimal shells
+
+set -e
 
 # Configuration
 DOMAIN="$1"
@@ -12,13 +15,17 @@ TYPE="${4:-A}"
 # Check if domain is provided
 if [ -z "$DOMAIN" ]; then
     echo "Usage: $0 <domain> [server] [protocol] [type]"
+    echo "Protocols: udp, tcp, https"
+    echo "Types: A, AAAA, MX"
     echo "Example: $0 google.com 8.8.8.8 udp A"
     exit 1
 fi
 
 # Simple logging
 log() {
-    echo "[$(date)] $*" >&2
+    if [ "${VERBOSE:-0}" = "1" ]; then
+        echo "[$(date)] $*" >&2
+    fi
 }
 
 error() {

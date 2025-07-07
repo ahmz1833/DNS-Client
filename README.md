@@ -24,7 +24,8 @@ Your system status:
 1. **dns-proxy** - DNS proxy daemon (port 5354)
 2. **dns-query** - Direct DNS query tool (bypasses system resolver)
 3. **dns-config** - Configuration and system integration
-4. **dns-backend** - systemd-resolved backend configuration
+4. **dns-simple** - Minimal busybox-compatible DNS client
+5. **dns-minimal** - Ultra-minimal raw packet DNS client
 
 ## Installation & Setup
 
