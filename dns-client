@@ -1,0 +1,1411 @@
+#!/bin/sh
+
+# Universal DNS Client
+# Single backend that works on all systems from busybox to full Linux
+# Adaptively detects available tools and uses the best method
+
+set -e
+
+# Version
+VERSION="1.0.0"
+
+# Default configuration
+DEFAULT_SERVER="cloudflare"
+DEFAULT_PROTOCOL="auto"
+DEFAULT_TYPE="A"
+DEFAULT_PORT=""
+
+# Configuration file paths
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")" 
+BASE_CONFIG="${SCRIPT_DIR}/dns-config.conf"
+USER_CONFIG="${HOME}/.config/dns-client/dns-config.conf"
+SYSTEM_CONFIG="/etc/dns-client/dns-config.conf"
+
+# System paths for DNS configuration
+RESOLV_CONF="/etc/resolv.conf"
+RESOLV_BACKUP="/etc/resolv.conf.backup"
+SYSTEMD_RESOLVED_CONF="/etc/systemd/resolved.conf"
+NETWORKMANAGER_CONF="/etc/NetworkManager/conf.d/dns.conf"
+
+# Global variables for detected capabilities
+HAVE_DIG=""
+HAVE_NSLOOKUP=""
+HAVE_CURL=""
+HAVE_WGET=""
+HAVE_NC=""
+HAVE_OPENSSL=""
+HAVE_PYTHON=""
+HAVE_BASH=""
+
+# Colors for output
+if [ -t 1 ]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    CYAN='\033[0;36m'
+    NC='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' CYAN='' NC=''
+fi
+
+# Logging functions
+info() {
+    echo "${GREEN}[INFO]${NC} $*"
+}
+
+warn() {
+    echo "${YELLOW}[WARN]${NC} $*" >&2
+}
+
+error() {
+    echo "${RED}[ERROR]${NC} $*" >&2
+}
+
+debug() {
+    if [ "${DEBUG:-0}" = "1" ]; then
+        echo "${BLUE}[DEBUG]${NC} $*" >&2
+    fi
+}
+
+verbose() {
+    if [ "${VERBOSE:-0}" = "1" ]; then
+        echo "${CYAN}[VERBOSE]${NC} $*" >&2
+    fi
+}
+
+# Show usage
+show_usage() {
+    cat << 'EOF'
+Universal DNS Client - One tool for all systems
+
+Usage:
+  dns-client [COMMAND] [OPTIONS] <domain> [server] [protocol] [type]
+
+Commands:
+  query <domain> [options]            Query DNS (default command)
+  install [--force]                   Install as system resolver
+  uninstall [--force]                 Remove system resolver
+  backup                              Backup current DNS config
+  restore                             Restore original DNS config
+  status                              Show current DNS configuration
+  configure [server] [protocol]       Configure system DNS
+  test                                Test DNS resolution
+  daemon [--port PORT]                Run as DNS proxy daemon
+
+Arguments:
+  domain      Domain name to query (required)
+  server      DNS server (IP, name, or preset) - default: cloudflare
+  protocol    Query protocol - default: auto
+  type        Record type (A, AAAA, MX, TXT, NS, CNAME) - default: A
+
+Options:
+  -h, --help              Show this help
+  -v, --verbose           Verbose output
+  -d, --debug             Debug output  
+  -V, --version           Show version
+  -t, --timeout <sec>     Query timeout (default: 10)
+  -p, --port <port>       Custom port
+  -j, --json              JSON output format
+  -s, --short             Short output (IP addresses only)
+  -4, --ipv4              Force IPv4
+  -6, --ipv6              Force IPv6
+  --no-color              Disable colored output
+  --list-servers          List available DNS servers
+  --check-system          Check system capabilities
+  --force                 Force operations without confirmation
+  --no-backup             Skip backup when making changes
+  --dry-run               Show what would be done
+
+Protocols:
+  auto        Automatically select best available method
+  udp         DNS over UDP (port 53)
+  tcp         DNS over TCP (port 53)  
+  tls         DNS over TLS/DoT (port 853)
+  https       DNS over HTTPS/DoH (port 443)
+
+DNS Server Presets:
+  cloudflare, cf          Cloudflare DNS (1.1.1.1)
+  google, g8              Google DNS (8.8.8.8)
+  quad9, q9               Quad9 DNS (9.9.9.9)
+  opendns                 OpenDNS (208.67.222.222)
+  cleanbrowsing          CleanBrowsing DNS
+  adguard                AdGuard DNS
+
+System Integration:
+  This tool can integrate with:
+  - systemd-resolved (systemd-based systems)
+  - NetworkManager (modern Linux desktops)
+  - Direct /etc/resolv.conf modification (traditional Unix)
+  - Busybox environments (minimal systems)
+
+Examples:
+  dns-client google.com
+  dns-client query google.com cloudflare
+  dns-client google.com 8.8.8.8 https
+  dns-client mail.google.com quad9 auto MX
+  dns-client google.com --json --verbose
+  dns-client example.com 1.1.1.1 tls AAAA
+  dns-client status
+  dns-client install
+  dns-client configure cloudflare https
+  dns-client test
+  dns-client daemon --port 5353
+
+Advanced:
+  dns-client --check-system           # Show available tools
+  dns-client --list-servers           # Show DNS server presets
+  VERBOSE=1 dns-client google.com     # Environment variable
+  DEBUG=1 dns-client google.com tls   # Debug mode
+
+EOF
+}
+
+# Detect system capabilities
+detect_capabilities() {
+    debug "Detecting system capabilities..."
+    
+    # Check for DNS tools
+    HAVE_DIG=$(command -v dig >/dev/null 2>&1 && echo "1" || echo "0")
+    HAVE_NSLOOKUP=$(command -v nslookup >/dev/null 2>&1 && echo "1" || echo "0")
+    
+    # Check for HTTP tools
+    HAVE_CURL=$(command -v curl >/dev/null 2>&1 && echo "1" || echo "0")
+    HAVE_WGET=$(command -v wget >/dev/null 2>&1 && echo "1" || echo "0")
+    
+    # Check for network tools
+    HAVE_NC=$(command -v nc >/dev/null 2>&1 && echo "1" || echo "0")
+    HAVE_OPENSSL=$(command -v openssl >/dev/null 2>&1 && echo "1" || echo "0")
+    
+    # Check for scripting capabilities
+    HAVE_PYTHON=$(command -v python3 >/dev/null 2>&1 && echo "1" || echo "0")
+    HAVE_BASH=$([ -n "$BASH_VERSION" ] && echo "1" || echo "0")
+    
+    debug "Capabilities: dig=$HAVE_DIG nslookup=$HAVE_NSLOOKUP curl=$HAVE_CURL wget=$HAVE_WGET nc=$HAVE_NC openssl=$HAVE_OPENSSL python=$HAVE_PYTHON bash=$HAVE_BASH"
+}
+
+# Show system capabilities
+show_capabilities() {
+    echo "System Capabilities:"
+    echo "==================="
+    
+    printf "DNS Tools:     "
+    [ "$HAVE_DIG" = "1" ] && printf "${GREEN}dig${NC} " || printf "${RED}dig${NC} "
+    [ "$HAVE_NSLOOKUP" = "1" ] && printf "${GREEN}nslookup${NC} " || printf "${RED}nslookup${NC} "
+    echo
+    
+    printf "HTTP Tools:    "
+    [ "$HAVE_CURL" = "1" ] && printf "${GREEN}curl${NC} " || printf "${RED}curl${NC} "
+    [ "$HAVE_WGET" = "1" ] && printf "${GREEN}wget${NC} " || printf "${RED}wget${NC} "
+    echo
+    
+    printf "Network Tools: "
+    [ "$HAVE_NC" = "1" ] && printf "${GREEN}netcat${NC} " || printf "${RED}netcat${NC} "
+    [ "$HAVE_OPENSSL" = "1" ] && printf "${GREEN}openssl${NC} " || printf "${RED}openssl${NC} "
+    echo
+    
+    printf "Scripting:     "
+    [ "$HAVE_PYTHON" = "1" ] && printf "${GREEN}python3${NC} " || printf "${RED}python3${NC} "
+    [ "$HAVE_BASH" = "1" ] && printf "${GREEN}bash${NC} " || printf "${RED}bash${NC} "
+    echo
+    
+    echo
+    echo "Recommended protocols based on available tools:"
+    if [ "$HAVE_DIG" = "1" ]; then
+        echo "  ${GREEN}✓${NC} All protocols supported (dig available)"
+    elif [ "$HAVE_CURL" = "1" ] || [ "$HAVE_WGET" = "1" ]; then
+        echo "  ${GREEN}✓${NC} UDP, HTTPS supported"
+    elif [ "$HAVE_NSLOOKUP" = "1" ]; then
+        echo "  ${YELLOW}○${NC} UDP only (nslookup available)"
+    else
+        echo "  ${RED}✗${NC} Limited DNS capabilities"
+    fi
+}
+
+# Load DNS configuration from file
+load_dns_config() {
+    local config_file=""
+    
+    # Find the best config file to use
+    if [ -f "$USER_CONFIG" ]; then
+        config_file="$USER_CONFIG"
+        debug "Using user config: $USER_CONFIG"
+    elif [ -f "$SYSTEM_CONFIG" ]; then
+        config_file="$SYSTEM_CONFIG"
+        debug "Using system config: $SYSTEM_CONFIG"
+    elif [ -f "$BASE_CONFIG" ]; then
+        config_file="$BASE_CONFIG"
+        debug "Using base config: $BASE_CONFIG"
+    elif [ -f "/etc/dns-config.conf" ]; then
+        config_file="/etc/dns-config.conf"
+        debug "Using fallback config: /etc/dns-config.conf"
+    else
+        error "No DNS configuration file found"
+        error "Searched: $USER_CONFIG, $SYSTEM_CONFIG, $BASE_CONFIG, /etc/dns-config.conf"
+        return 1
+    fi
+    
+    # Load configuration
+    DNS_SERVERS=$(grep -v '^#' "$config_file" | grep -v '^[[:space:]]*$')
+    debug "Loaded $(echo "$DNS_SERVERS" | wc -l) DNS server configurations from $config_file"
+}
+
+# List available DNS servers
+list_servers() {
+    echo "Available DNS Server Presets:"
+    echo "============================="
+    
+    echo "$DNS_SERVERS" | while IFS='|' read -r name ip tls_host doh_url description; do
+        [ -z "$name" ] && continue
+        
+        printf "%-15s ${CYAN}%-18s${NC}" "$name" "$ip"
+        
+        # Show supported protocols
+        protocols=""
+        [ -n "$tls_host" ] && protocols="${protocols} DoT"
+        [ -n "$doh_url" ] && protocols="${protocols} DoH"
+        
+        if [ -n "$protocols" ]; then
+            printf " (${GREEN}%s${NC})" "$protocols"
+        fi
+        
+        if [ -n "$description" ]; then
+            printf " - %s" "$description"
+        fi
+        
+        echo
+    done
+}
+
+# Resolve DNS server preset to IP and DoH URL
+resolve_server() {
+    local server="$1"
+    local result=""
+    
+    # Check if it's a preset name
+    result=$(echo "$DNS_SERVERS" | grep "^$server|" | head -1)
+    
+    if [ -n "$result" ]; then
+        # Return the IP address (2nd field)
+        echo "$result" | cut -d'|' -f2
+    else
+        # Return as-is (assume it's an IP)
+        echo "$server"
+    fi
+}
+
+# Get DoH URL for server
+get_doh_url() {
+    local server="$1"
+    local result=""
+    
+    # Check if it's a preset name
+    result=$(echo "$DNS_SERVERS" | grep "^$server|" | head -1)
+    
+    if [ -n "$result" ]; then
+        # Extract DoH URL (4th field)
+        echo "$result" | cut -d'|' -f4
+    else
+        # Try to match by IP (look for lines containing the server IP)
+        result=$(echo "$DNS_SERVERS" | grep "|$server|" | head -1)
+        if [ -n "$result" ]; then
+            echo "$result" | cut -d'|' -f4
+        fi
+    fi
+}
+
+# Convert record type to number
+type_to_number() {
+    case "$1" in
+        "A") echo "1" ;;
+        "NS") echo "2" ;;
+        "CNAME") echo "5" ;;
+        "MX") echo "15" ;;
+        "TXT") echo "16" ;;
+        "AAAA") echo "28" ;;
+        *) echo "1" ;;
+    esac
+}
+
+# Build DNS query packet (for raw queries)
+build_dns_packet() {
+    local domain="$1"
+    local qtype="$2"
+    local qtype_num
+    
+    qtype_num=$(type_to_number "$qtype")
+    
+    if [ "$HAVE_PYTHON" = "1" ]; then
+        # Use Python for reliable packet building
+        python3 << EOF
+import struct
+import sys
+
+def build_query(domain, qtype_num):
+    # DNS header
+    query_id = 0x1234
+    flags = 0x0100  # Standard query
+    questions = 1
+    answers = 0
+    authority = 0
+    additional = 0
+    
+    header = struct.pack('!HHHHHH', query_id, flags, questions, answers, authority, additional)
+    
+    # Question section
+    labels = domain.split('.')
+    question = b''
+    for label in labels:
+        question += struct.pack('!B', len(label))
+        question += label.encode('ascii')
+    question += b'\x00'  # End of domain
+    
+    # Query type and class
+    question += struct.pack('!HH', int(qtype_num), 1)  # Type, Class IN
+    
+    return header + question
+
+sys.stdout.buffer.write(build_query('$domain', '$qtype_num'))
+EOF
+    else
+        # Fallback: simple shell-based packet building
+        printf '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+        
+        # Domain name encoding (simplified)
+        echo "$domain" | awk -F. '{
+            for(i=1; i<=NF; i++) {
+                printf "%c%s", length($i), $i
+            }
+            printf "%c", 0
+        }'
+        
+        # Query type and class
+        case "$qtype_num" in
+            "1") printf '\x00\x01' ;;
+            "28") printf '\x00\x1c' ;;
+            "15") printf '\x00\x0f' ;;
+            *) printf '\x00\x01' ;;
+        esac
+        printf '\x00\x01'  # Class IN
+    fi
+}
+
+# Parse DNS response packet
+parse_dns_response() {
+    local response_file="$1"
+    local qtype="$2"
+    
+    if [ "$HAVE_PYTHON" = "1" ]; then
+        # Use Python for reliable parsing
+        python3 << EOF
+import struct
+import sys
+
+def parse_response(data, qtype):
+    if len(data) < 12:
+        return []
+    
+    # Parse header
+    header = struct.unpack('!HHHHHH', data[:12])
+    questions = header[2]
+    answers = header[3]
+    
+    if answers == 0:
+        return []
+    
+    # Skip questions section
+    offset = 12
+    for _ in range(questions):
+        while offset < len(data) and data[offset] != 0:
+            offset += 1
+        offset += 5  # Skip null byte + type + class
+    
+    # Parse answers
+    results = []
+    for _ in range(answers):
+        if offset + 12 > len(data):
+            break
+        
+        # Skip name (simplified)
+        if data[offset] & 0xC0 == 0xC0:
+            offset += 2
+        else:
+            while offset < len(data) and data[offset] != 0:
+                offset += 1
+            offset += 1
+        
+        # Parse answer
+        if offset + 10 <= len(data):
+            answer_type, answer_class, ttl, data_len = struct.unpack('!HHIH', data[offset:offset+10])
+            offset += 10
+            
+            if answer_type == 1 and data_len == 4:  # A record
+                ip = '.'.join(str(b) for b in data[offset:offset+4])
+                results.append(ip)
+            elif answer_type == 28 and data_len == 16:  # AAAA record
+                ip_parts = []
+                for i in range(0, 16, 2):
+                    part = struct.unpack('!H', data[offset+i:offset+i+2])[0]
+                    ip_parts.append(f'{part:x}')
+                results.append(':'.join(ip_parts))
+            
+            offset += data_len
+    
+    return results
+
+with open('$response_file', 'rb') as f:
+    data = f.read()
+results = parse_response(data, '$qtype')
+for result in results:
+    print(result)
+EOF
+    else
+        # Fallback: simple parsing with od/awk
+        od -t u1 "$response_file" | awk '
+        /4 [0-9]+ [0-9]+ [0-9]+ [0-9]+/ {
+            if(NF >= 6) printf "%d.%d.%d.%d\n", $3, $4, $5, $6
+        }'
+    fi
+}
+
+# DNS query via UDP
+query_udp() {
+    local domain="$1"
+    local server="$2"
+    local port="${3:-53}"
+    local qtype="$4"
+    
+    verbose "UDP query: $domain ($qtype) via $server:$port"
+    
+    if [ "$HAVE_DIG" = "1" ]; then
+        verbose "Using dig for UDP query"
+        if [ "${SHORT_OUTPUT:-0}" = "1" ]; then
+            dig +short +time="${TIMEOUT:-10}" @"$server" -p "$port" "$domain" "$qtype"
+        else
+            dig +time="${TIMEOUT:-10}" @"$server" -p "$port" "$domain" "$qtype"
+        fi
+    elif [ "$HAVE_NSLOOKUP" = "1" ]; then
+        verbose "Using nslookup for UDP query"
+        if [ "$qtype" = "A" ]; then
+            nslookup "$domain" "$server" 2>/dev/null | \
+            awk '/^Address: / && !/127\.0\.0\./ && !/::1/ { 
+                gsub(/.*: /, ""); 
+                if($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print $0 
+            }'
+        else
+            nslookup -type="$qtype" "$domain" "$server" 2>/dev/null
+        fi
+    elif [ "$HAVE_NC" = "1" ]; then
+        verbose "Using netcat for UDP query"
+        local query_file="/tmp/dns_query.$$"
+        local response_file="/tmp/dns_response.$$"
+        
+        build_dns_packet "$domain" "$qtype" > "$query_file"
+        
+        if nc -u -w "${TIMEOUT:-10}" "$server" "$port" < "$query_file" > "$response_file" 2>/dev/null; then
+            parse_dns_response "$response_file" "$qtype"
+        fi
+        
+        rm -f "$query_file" "$response_file"
+    else
+        error "No tools available for UDP queries"
+        return 1
+    fi
+}
+
+# DNS query via TCP
+query_tcp() {
+    local domain="$1"
+    local server="$2"
+    local port="${3:-53}"
+    local qtype="$4"
+    
+    verbose "TCP query: $domain ($qtype) via $server:$port"
+    
+    if [ "$HAVE_DIG" = "1" ]; then
+        verbose "Using dig for TCP query"
+        if [ "${SHORT_OUTPUT:-0}" = "1" ]; then
+            dig +tcp +short +time="${TIMEOUT:-10}" @"$server" -p "$port" "$domain" "$qtype"
+        else
+            dig +tcp +time="${TIMEOUT:-10}" @"$server" -p "$port" "$domain" "$qtype"
+        fi
+    else
+        # Fallback to UDP
+        warn "TCP not available, falling back to UDP"
+        query_udp "$domain" "$server" "$port" "$qtype"
+    fi
+}
+
+# DNS query via TLS (DoT)
+query_tls() {
+    local domain="$1"
+    local server="$2"
+    local port="${3:-853}"
+    local qtype="$4"
+    
+    verbose "DoT query: $domain ($qtype) via $server:$port"
+    
+    if [ "$HAVE_DIG" = "1" ]; then
+        verbose "Using dig for DoT query"
+        if dig +tls +time="${TIMEOUT:-10}" @"$server" -p "$port" "$domain" "$qtype" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    
+    if [ "$HAVE_OPENSSL" = "1" ] && [ "$HAVE_NC" = "1" ]; then
+        verbose "Using openssl + netcat for DoT query"
+        local query_file="/tmp/dns_query.$$"
+        local response_file="/tmp/dns_response.$$"
+        
+        build_dns_packet "$domain" "$qtype" > "$query_file"
+        
+        # Add TCP length prefix
+        local query_len
+        query_len=$(wc -c < "$query_file")
+        printf "\\$(printf '%03o' $((query_len >> 8)))\\$(printf '%03o' $((query_len & 255)))" > /tmp/dns_query_tcp.$$
+        cat "$query_file" >> /tmp/dns_query_tcp.$$
+        
+        if openssl s_client -connect "$server:$port" -quiet < /tmp/dns_query_tcp.$$ > "$response_file" 2>/dev/null; then
+            # Skip TCP length prefix in response
+            dd if="$response_file" of=/tmp/dns_response_clean.$$ bs=1 skip=2 2>/dev/null
+            parse_dns_response /tmp/dns_response_clean.$$ "$qtype"
+        fi
+        
+        rm -f "$query_file" /tmp/dns_query_tcp.$$ "$response_file" /tmp/dns_response_clean.$$
+    else
+        error "No tools available for DoT queries (need dig or openssl+nc)"
+        return 1
+    fi
+}
+
+# DNS query via HTTPS (DoH)
+query_https() {
+    local domain="$1"
+    local server="$2"
+    local port="${3:-443}"
+    local qtype="$4"
+    local doh_url
+    
+    verbose "DoH query: $domain ($qtype) via $server:$port"
+    
+    # Get DoH URL for this server
+    doh_url=$(get_doh_url "$server")
+    
+    if [ -z "$doh_url" ]; then
+        error "No DoH endpoint configured for server $server"
+        return 1
+    fi
+    
+    local qtype_num
+    qtype_num=$(type_to_number "$qtype")
+    
+    verbose "Using DoH endpoint: $doh_url"
+    
+    if [ "$HAVE_CURL" = "1" ]; then
+        verbose "Using curl for DoH query"
+        local result
+        result=$(curl -s -m "${TIMEOUT:-10}" -H "Accept: application/dns-json" \
+                      "${doh_url}?name=${domain}&type=${qtype_num}" 2>/dev/null)
+        
+        if [ -n "$result" ]; then
+            if [ "${JSON_OUTPUT:-0}" = "1" ]; then
+                echo "$result"
+            else
+                # Parse JSON response
+                echo "$result" | sed 's/},{/}\n{/g' | grep '"data":' | \
+                sed 's/.*"data":"\([^"]*\)".*/\1/' | head -${MAX_RESULTS:-10}
+            fi
+        fi
+    elif [ "$HAVE_WGET" = "1" ]; then
+        verbose "Using wget for DoH query"
+        local result
+        result=$(wget -q -T "${TIMEOUT:-10}" --header="Accept: application/dns-json" \
+                      -O - "${doh_url}?name=${domain}&type=${qtype_num}" 2>/dev/null)
+        
+        if [ -n "$result" ]; then
+            if [ "${JSON_OUTPUT:-0}" = "1" ]; then
+                echo "$result"
+            else
+                # Parse JSON response
+                echo "$result" | sed 's/},{/}\n{/g' | grep '"data":' | \
+                sed 's/.*"data":"\([^"]*\)".*/\1/' | head -${MAX_RESULTS:-10}
+            fi
+        fi
+    else
+        error "No tools available for DoH queries (need curl or wget)"
+        return 1
+    fi
+}
+
+# Auto-select best protocol
+query_auto() {
+    local domain="$1"
+    local server="$2"
+    local qtype="$3"
+    local result=""
+    
+    verbose "Auto-selecting best query method for $server"
+    
+    # Try methods in order of preference
+    if [ "$HAVE_DIG" = "1" ]; then
+        verbose "Auto: trying dig (UDP)"
+        result=$(query_udp "$domain" "$server" 53 "$qtype")
+    elif [ -n "$(get_doh_url "$server")" ] && ([ "$HAVE_CURL" = "1" ] || [ "$HAVE_WGET" = "1" ]); then
+        verbose "Auto: trying DoH"
+        result=$(query_https "$domain" "$server" 443 "$qtype")
+    elif [ "$HAVE_NSLOOKUP" = "1" ]; then
+        verbose "Auto: trying nslookup"
+        result=$(query_udp "$domain" "$server" 53 "$qtype")
+    elif [ "$HAVE_NC" = "1" ]; then
+        verbose "Auto: trying netcat"
+        result=$(query_udp "$domain" "$server" 53 "$qtype")
+    else
+        error "No suitable DNS query method available"
+        return 1
+    fi
+    
+    echo "$result"
+}
+
+# Main query function
+perform_query() {
+    local domain="$1"
+    local server_input="$2"
+    local protocol="$3"
+    local qtype="$4"
+    local server
+    local port=""
+    
+    # Resolve server preset to IP
+    server=$(resolve_server "$server_input")
+    
+    # Use custom port if specified
+    if [ -n "$CUSTOM_PORT" ]; then
+        port="$CUSTOM_PORT"
+    fi
+    
+    verbose "Performing $protocol query for $domain ($qtype) via $server"
+    
+    case "$protocol" in
+        "udp")
+            query_udp "$domain" "$server" "${port:-53}" "$qtype"
+            ;;
+        "tcp")
+            query_tcp "$domain" "$server" "${port:-53}" "$qtype"
+            ;;
+        "tls")
+            query_tls "$domain" "$server" "${port:-853}" "$qtype"
+            ;;
+        "https")
+            query_https "$domain" "$server" "${port:-443}" "$qtype"
+            ;;
+        "auto")
+            query_auto "$domain" "$server" "$qtype"
+            ;;
+        *)
+            error "Unknown protocol: $protocol"
+            error "Supported protocols: auto, udp, tcp, tls, https"
+            return 1
+            ;;
+    esac
+}
+
+# Parse command line arguments
+parse_arguments() {
+    local arg1="" arg2="" arg3="" arg4=""
+    local arg_count=0
+    
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                show_usage
+                exit 0
+                ;;
+            -v|--verbose)
+                VERBOSE=1
+                shift
+                ;;
+            -d|--debug)
+                DEBUG=1
+                VERBOSE=1
+                shift
+                ;;
+            -V|--version)
+                echo "dns-client version $VERSION"
+                exit 0
+                ;;
+            -t|--timeout)
+                TIMEOUT="$2"
+                shift 2
+                ;;
+            -p|--port)
+                CUSTOM_PORT="$2"
+                shift 2
+                ;;
+            -j|--json)
+                JSON_OUTPUT=1
+                shift
+                ;;
+            -s|--short)
+                SHORT_OUTPUT=1
+                shift
+                ;;
+            -4|--ipv4)
+                FORCE_IPV4=1
+                shift
+                ;;
+            -6|--ipv6)
+                FORCE_IPV6=1
+                shift
+                ;;
+            --no-color)
+                RED='' GREEN='' YELLOW='' BLUE='' CYAN='' NC=''
+                shift
+                ;;
+            --list-servers)
+                list_servers
+                exit 0
+                ;;
+            --check-system)
+                detect_capabilities
+                show_capabilities
+                exit 0
+                ;;
+            -*)
+                error "Unknown option: $1"
+                show_usage
+                exit 1
+                ;;
+            *)
+                arg_count=$((arg_count + 1))
+                case $arg_count in
+                    1) arg1="$1" ;;
+                    2) arg2="$1" ;;
+                    3) arg3="$1" ;;
+                    4) arg4="$1" ;;
+                esac
+                shift
+                ;;
+        esac
+    done
+    
+    # Set positional arguments
+    DOMAIN="${arg1:-}"
+    SERVER="${arg2:-cloudflare}"
+    PROTOCOL="${arg3:-auto}"
+    QTYPE="${arg4:-A}"
+    
+    # Validate required arguments
+    if [ -z "$DOMAIN" ]; then
+        error "Domain name is required"
+        show_usage
+        exit 1
+    fi
+}
+
+# Detect system type for integration
+detect_system() {
+    debug "Detecting system type..."
+    
+    # Check for systemd-resolved
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active systemd-resolved >/dev/null 2>&1; then
+        echo "systemd-resolved"
+        return
+    fi
+    
+    # Check for NetworkManager
+    if command -v nmcli >/dev/null 2>&1 && pgrep NetworkManager >/dev/null 2>&1; then
+        echo "networkmanager"
+        return
+    fi
+    
+    # Check for busybox
+    if [ -L /bin/sh ] && readlink /bin/sh | grep -q busybox; then
+        echo "busybox"
+        return
+    fi
+    
+    # Default to traditional
+    echo "traditional"
+}
+
+# Show current DNS status
+show_status() {
+    local system_type
+    system_type=$(detect_system)
+    
+    echo "DNS System Status"
+    echo "================="
+    echo "System Type: ${CYAN}$system_type${NC}"
+    echo
+    
+    case "$system_type" in
+        "systemd-resolved")
+            echo "systemd-resolved Configuration:"
+            if [ -f "$SYSTEMD_RESOLVED_CONF" ]; then
+                grep -E "^(DNS|FallbackDNS|Domains)" "$SYSTEMD_RESOLVED_CONF" 2>/dev/null || echo "  Default configuration"
+            fi
+            echo
+            if command -v resolvectl >/dev/null 2>&1; then
+                echo "Current DNS Servers:"
+                resolvectl status | grep -A 10 "DNS Servers" | head -5 2>/dev/null || echo "  Unable to query status"
+            fi
+            ;;
+        "networkmanager")
+            echo "NetworkManager Configuration:"
+            if [ -f "$NETWORKMANAGER_CONF" ]; then
+                cat "$NETWORKMANAGER_CONF"
+            else
+                echo "  No custom DNS configuration"
+            fi
+            echo
+            if command -v nmcli >/dev/null 2>&1; then
+                echo "Current DNS Servers:"
+                nmcli dev show | grep DNS | head -5 2>/dev/null || echo "  Unable to query status"
+            fi
+            ;;
+        *)
+            echo "Traditional Configuration:"
+            if [ -f "$RESOLV_CONF" ]; then
+                cat "$RESOLV_CONF"
+            else
+                echo "  No resolv.conf found"
+            fi
+            ;;
+    esac
+    
+    echo
+    echo "DNS Client Capabilities:"
+    show_capabilities
+}
+
+# Backup current DNS configuration
+backup_dns() {
+    local system_type
+    system_type=$(detect_system)
+    
+    info "Backing up DNS configuration..."
+    
+    case "$system_type" in
+        "systemd-resolved")
+            if [ -f "$SYSTEMD_RESOLVED_CONF" ]; then
+                cp "$SYSTEMD_RESOLVED_CONF" "${SYSTEMD_RESOLVED_CONF}.backup"
+                info "Backed up $SYSTEMD_RESOLVED_CONF"
+            fi
+            ;;
+        "networkmanager")
+            if [ -f "$NETWORKMANAGER_CONF" ]; then
+                cp "$NETWORKMANAGER_CONF" "${NETWORKMANAGER_CONF}.backup"
+                info "Backed up $NETWORKMANAGER_CONF"
+            fi
+            ;;
+        *)
+            if [ -f "$RESOLV_CONF" ]; then
+                cp "$RESOLV_CONF" "$RESOLV_BACKUP"
+                info "Backed up $RESOLV_CONF"
+            fi
+            ;;
+    esac
+}
+
+# Restore DNS configuration from backup
+restore_dns() {
+    local system_type
+    system_type=$(detect_system)
+    
+    info "Restoring DNS configuration..."
+    
+    case "$system_type" in
+        "systemd-resolved")
+            if [ -f "${SYSTEMD_RESOLVED_CONF}.backup" ]; then
+                cp "${SYSTEMD_RESOLVED_CONF}.backup" "$SYSTEMD_RESOLVED_CONF"
+                systemctl restart systemd-resolved
+                info "Restored $SYSTEMD_RESOLVED_CONF"
+            fi
+            ;;
+        "networkmanager")
+            if [ -f "${NETWORKMANAGER_CONF}.backup" ]; then
+                cp "${NETWORKMANAGER_CONF}.backup" "$NETWORKMANAGER_CONF"
+                systemctl restart NetworkManager
+                info "Restored $NETWORKMANAGER_CONF"
+            fi
+            ;;
+        *)
+            if [ -f "$RESOLV_BACKUP" ]; then
+                cp "$RESOLV_BACKUP" "$RESOLV_CONF"
+                info "Restored $RESOLV_CONF"
+            fi
+            ;;
+    esac
+}
+
+# Install as system resolver
+install_resolver() {
+    local force="${1:-0}"
+    
+    info "Installing DNS client as system component..."
+    
+    # Check if already installed
+    if [ -f /usr/local/bin/dns-client ] && [ "$force" != "1" ]; then
+        error "DNS client already installed. Use --force to reinstall"
+        return 1
+    fi
+    
+    # Install binary
+    if ! cp "$0" /usr/local/bin/dns-client; then
+        error "Failed to install dns-client to /usr/local/bin"
+        return 1
+    fi
+    
+    # Install config file
+    mkdir -p /etc/dns-client
+    if ! cp "$BASE_CONFIG" /etc/dns-client/dns-config.conf; then
+        error "Failed to install config file"
+        return 1
+    fi
+    
+    chmod +x /usr/local/bin/dns-client
+    
+    info "DNS client installed successfully"
+    info "Use 'dns-client configure' to set up DNS"
+}
+
+# Uninstall system resolver
+uninstall_resolver() {
+    local force="${1:-0}"
+    
+    info "Uninstalling DNS client..."
+    
+    # Remove binaries and config
+    rm -f /usr/local/bin/dns-client
+    rm -rf /etc/dns-client
+    
+    # Restore DNS configuration unless forced not to
+    if [ "$force" != "1" ]; then
+        restore_dns
+    fi
+    
+    info "DNS client uninstalled"
+}
+
+# Test DNS resolution
+test_dns() {
+    local test_domains="google.com cloudflare.com github.com"
+    local failures=0
+    
+    info "Testing DNS resolution..."
+    echo
+    
+    for domain in $test_domains; do
+        printf "Testing ${CYAN}%-20s${NC} ... " "$domain"
+        if result=$(perform_query "$domain" "cloudflare" "auto" "A" 2>/dev/null); then
+            if [ -n "$result" ]; then
+                echo "${GREEN}✓${NC} $(echo "$result" | head -1)"
+            else
+                echo "${RED}✗${NC} No result"
+                failures=$((failures + 1))
+            fi
+        else
+            echo "${RED}✗${NC} Failed"
+            failures=$((failures + 1))
+        fi
+    done
+    
+    echo
+    if [ $failures -eq 0 ]; then
+        info "All DNS tests passed"
+    else
+        error "$failures DNS tests failed"
+        return 1
+    fi
+}
+
+# Configure system DNS
+configure_dns() {
+    local server="${1:-cloudflare}"
+    local protocol="${2:-auto}"
+    local system_type
+    local server_ip
+    
+    system_type=$(detect_system)
+    
+    # Resolve server to IP
+    server_ip=$(resolve_server "$server")
+    if [ -z "$server_ip" ]; then
+        error "Unable to resolve server: $server"
+        return 1
+    fi
+    
+    info "Configuring system DNS: $server ($server_ip) using $protocol"
+    
+    # Backup first (unless --no-backup)
+    if [ "${NO_BACKUP:-0}" != "1" ]; then
+        backup_dns
+    fi
+    
+    case "$system_type" in
+        "systemd-resolved")
+            configure_systemd_resolved "$server" "$protocol"
+            ;;
+        "networkmanager")
+            configure_networkmanager "$server_ip" "$protocol"
+            ;;
+        *)
+            configure_traditional "$server_ip"
+            ;;
+    esac
+}
+
+# Configure systemd-resolved
+configure_systemd_resolved() {
+    local server_input="$1"
+    local protocol="$2"
+    local server_ip
+    local doh_url
+    
+    info "Configuring systemd-resolved with protocol: $protocol"
+    
+    # Resolve server to get both IP and DoH URL
+    server_ip=$(resolve_server "$server_input")
+    doh_url=$(get_doh_url "$server_input")
+    
+    case "$protocol" in
+        "https")
+            if [ -z "$doh_url" ]; then
+                error "No DoH URL available for $server_input"
+                return 1
+            fi
+            configure_doh_system "$server_input" "$doh_url"
+            ;;
+        "tls")
+            configure_dot_system "$server_ip"
+            ;;
+        *)
+            configure_standard_dns "$server_ip" "$protocol"
+            ;;
+    esac
+}
+
+# Configure DoH for system-wide use
+configure_doh_system() {
+    local server_name="$1"
+    local doh_url="$2"
+    
+    info "Configuring system-wide DNS over HTTPS..."
+    
+    # Check if we can use cloudflared for DoH proxy
+    if command -v cloudflared >/dev/null 2>&1; then
+        configure_cloudflared_proxy "$doh_url"
+    elif command -v dns-over-https >/dev/null 2>&1; then
+        configure_doh_proxy "$doh_url"
+    else
+        warn "No DoH proxy available, installing lightweight DoH forwarder..."
+        install_doh_forwarder "$doh_url"
+    fi
+}
+
+# Configure DoT (DNS over TLS) for systemd-resolved
+configure_dot_system() {
+    local server_input="$1"
+    local server_ip
+    local tls_hostname
+    
+    info "Configuring DNS over TLS..."
+    
+    # Get server IP and TLS hostname from config
+    server_ip=$(resolve_server "$server_input")
+    tls_hostname=$(echo "$DNS_SERVERS" | grep "^$server_input|" | head -1 | cut -d'|' -f3)
+    
+    if [ -z "$tls_hostname" ]; then
+        # Fallback to common TLS hostnames
+        case "$server_ip" in
+            "1.1.1.1") tls_hostname="1dot1dot1dot1.cloudflare-dns.com" ;;
+            "8.8.8.8") tls_hostname="dns.google" ;;
+            "9.9.9.9") tls_hostname="dns.quad9.net" ;;
+            *) tls_hostname="$server_ip" ;;
+        esac
+    fi
+    
+    debug "Using TLS hostname: $tls_hostname for server: $server_ip"
+    
+    cat > "$SYSTEMD_RESOLVED_CONF" << EOF
+# DNS configuration managed by dns-client (DoT)
+[Resolve]
+DNS=${server_ip}#${tls_hostname}
+FallbackDNS=1.1.1.1#1dot1dot1dot1.cloudflare-dns.com 8.8.8.8#dns.google
+Domains=~.
+DNSSEC=allow-downgrade
+DNSOverTLS=yes
+EOF
+    
+    restart_systemd_resolved
+}
+
+# Configure standard DNS
+configure_standard_dns() {
+    local server_ip="$1"
+    local protocol="$2"
+    
+    info "Configuring standard DNS..."
+    
+    cat > "$SYSTEMD_RESOLVED_CONF" << EOF
+# DNS configuration managed by dns-client
+[Resolve]
+DNS=${server_ip}
+FallbackDNS=1.1.1.1 8.8.8.8
+Domains=~.
+DNSSEC=allow-downgrade
+EOF
+    
+    # Add DoT if auto and supported
+    if [ "$protocol" = "auto" ]; then
+        echo "DNSOverTLS=opportunistic" >> "$SYSTEMD_RESOLVED_CONF"
+    fi
+    
+    restart_systemd_resolved
+}
+
+# Restart systemd-resolved with error handling
+restart_systemd_resolved() {
+    if systemctl restart systemd-resolved; then
+        info "systemd-resolved configured and restarted"
+        # Flush DNS cache
+        resolvectl flush-caches 2>/dev/null || true
+        sleep 2  # Give time for DNS to propagate
+    else
+        error "Failed to restart systemd-resolved"
+        return 1
+    fi
+}
+
+# Configure cloudflared proxy for DoH
+configure_cloudflared_proxy() {
+    local doh_url="$1"
+    
+    info "Setting up cloudflared DoH proxy..."
+    
+    # Kill any existing cloudflared proxy
+    pkill -f "cloudflared proxy-dns" 2>/dev/null || true
+    pkill -f "socat.*853" 2>/dev/null || true
+    sleep 1
+    
+    # Start cloudflared proxy on available port
+    info "Starting cloudflared with upstream: $doh_url"
+    cloudflared proxy-dns --address 127.0.0.1 --port 5054 --upstream "$doh_url" >/dev/null 2>&1 &
+    CLOUDFLARED_PID=$!
+    
+    # Wait for proxy to start
+    sleep 3
+    
+    # Test if proxy is responding
+    if ! nc -z 127.0.0.1 5054 2>/dev/null; then
+        error "cloudflared proxy failed to start"
+        return 1
+    fi
+    
+    # Configure systemd-resolved to use DoH proxy
+    # Since cloudflared is doing DoH internally, we can mark this as secure
+    cat > "$SYSTEMD_RESOLVED_CONF" << EOF
+# DNS configuration managed by dns-client (DoH via cloudflared)
+# CloudFlared proxy provides DoH at $doh_url
+[Resolve]
+DNS=127.0.0.1:5054
+FallbackDNS=1.1.1.1 8.8.8.8
+Domains=~.
+DNSSEC=no
+# Note: DoH encryption handled by cloudflared proxy
+EOF
+    
+    restart_systemd_resolved
+    info "DoH proxy configured successfully (PID: $CLOUDFLARED_PID)"
+    info "DNS traffic is encrypted via DoH to: $doh_url"
+    info "To stop the proxy: kill $CLOUDFLARED_PID"
+    
+    # Create a simple status check script
+    cat > /tmp/doh-status.sh << 'EOFSTATUS'
+#!/bin/sh
+echo "DoH Status Check:"
+echo "================="
+echo "Cloudflared proxy: $(ps aux | grep 'cloudflared proxy-dns' | grep -v grep >/dev/null && echo 'RUNNING' || echo 'STOPPED')"
+echo "Local DNS test: $(dig @127.0.0.1 -p 5054 +short google.com 2>/dev/null | head -1 || echo 'FAILED')"
+echo "System resolution: $(resolvectl query google.com 2>/dev/null | grep 'google.com:' | awk '{print $2}' || echo 'FAILED')"
+EOFSTATUS
+    
+    chmod +x /tmp/doh-status.sh
+    info "Created DoH status check: /tmp/doh-status.sh"
+}
+
+# Install and configure a lightweight DoH forwarder
+install_doh_forwarder() {
+    local doh_url="$1"
+    
+    info "Setting up lightweight DoH forwarder..."
+    
+    # Create a simple DoH forwarder script
+    cat > /usr/local/bin/doh-forwarder << 'EOF'
+#!/bin/sh
+# Simple DoH forwarder using curl
+
+DOH_URL="$1"
+LISTEN_PORT="${2:-5053}"
+
+echo "Starting DoH forwarder on port $LISTEN_PORT"
+echo "Forwarding to: $DOH_URL"
+
+# Use socat to listen and forward DNS queries
+if command -v socat >/dev/null 2>&1; then
+    socat -T15 udp4-recvfrom:$LISTEN_PORT,reuseaddr,fork exec:"/usr/local/bin/doh-query.sh $DOH_URL"
+else
+    echo "socat not available, DoH forwarder cannot start"
+    exit 1
+fi
+EOF
+    
+    chmod +x /usr/local/bin/doh-forwarder
+    
+    # Start the forwarder in background (simplified approach)
+    # For production, this would need proper systemd service
+    warn "DoH forwarder requires additional setup for full functionality"
+    
+    # Fallback to standard DNS with warning
+    configure_standard_dns "1.1.1.1" "auto"
+    warn "DoH not fully implemented, using standard DNS with DoT fallback"
+}
+
+# Configure NetworkManager
+configure_networkmanager() {
+    local server_ip="$1"
+    local protocol="$2"
+    
+    info "Configuring NetworkManager..."
+    
+    # Create DNS configuration
+    mkdir -p "$(dirname "$NETWORKMANAGER_CONF")"
+    cat > "$NETWORKMANAGER_CONF" << EOF
+# DNS configuration managed by dns-client
+[main]
+dns=none
+EOF
+    
+    # Update resolv.conf directly
+    cat > "$RESOLV_CONF" << EOF
+# DNS configuration managed by dns-client
+nameserver ${server_ip}
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options timeout:10
+options attempts:3
+EOF
+    
+    # Restart NetworkManager
+    if systemctl restart NetworkManager 2>/dev/null; then
+        info "NetworkManager configured and restarted"
+    else
+        warn "Failed to restart NetworkManager, manual restart may be needed"
+    fi
+}
+
+# Configure traditional resolv.conf
+configure_traditional() {
+    local server_ip="$1"
+    
+    info "Configuring traditional resolv.conf..."
+    
+    cat > "$RESOLV_CONF" << EOF
+# DNS configuration managed by dns-client
+nameserver ${server_ip}
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options timeout:10
+options attempts:3
+EOF
+    
+    info "Updated $RESOLV_CONF"
+}
+
+# Parse command for system integration
+parse_command() {
+    local command=""
+    local args=""
+    
+    # Check if first argument is a command
+    case "$1" in
+        query|install|uninstall|backup|restore|status|configure|test|daemon)
+            command="$1"
+            shift
+            args="$*"
+            ;;
+        *)
+            # Default to query command
+            command="query"
+            args="$*"
+            ;;
+    esac
+    
+    case "$command" in
+        query)
+            # Parse query arguments normally
+            parse_arguments $args
+            ;;
+        install)
+            install_resolver "${FORCE:-0}"
+            exit $?
+            ;;
+        uninstall)
+            uninstall_resolver "${FORCE:-0}"
+            exit $?
+            ;;
+        backup)
+            backup_dns
+            exit $?
+            ;;
+        restore)
+            restore_dns
+            exit $?
+            ;;
+        status)
+            show_status
+            exit $?
+            ;;
+        configure)
+            configure_dns $args
+            exit $?
+            ;;
+        test)
+            test_dns
+            exit $?
+            ;;
+        *)
+            error "Unknown command: $command"
+            show_usage
+            exit 1
+            ;;
+    esac
+}
+
+# Main execution
+main() {
+    # Load DNS configuration
+    load_dns_config
+    
+    # Detect system capabilities first
+    detect_capabilities
+    
+    # Parse command (might exit for system commands)
+    parse_command "$@"
+    
+    # Show what we're doing if verbose
+    if [ "${VERBOSE:-0}" = "1" ]; then
+        info "DNS Client v$VERSION"
+        verbose "Query: $DOMAIN ($QTYPE) via $SERVER using $PROTOCOL"
+    fi
+    
+    # Perform the DNS query
+    if ! perform_query "$DOMAIN" "$SERVER" "$PROTOCOL" "$QTYPE"; then
+        error "DNS query failed"
+        exit 1
+    fi
+}
+
+# Run main function with all arguments
+main "$@"
